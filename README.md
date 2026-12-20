@@ -146,7 +146,7 @@ Put domains to **environment variable** `EXCLUDE_REDIRECT` separated by coma, e.
 
 These domains and their subdomains:
 
-- will be removed from existing redirect rules;
+- will be removed from script-managed redirects (manual NextDNS answers are preserved);
 - won't be added with new ones.
 
 ---
@@ -220,18 +220,62 @@ data: lists and rules used to set up blocks.
 
 ### NextDNS
 
-For `REDIRECT`:
+[NextDNS allows 500 rewrites per profile](https://docs.nextdns.io/api-reference/profiles/rewrites).
+The script reads existing records, deduplicates inputs, applies exclusions and reserves space for every
+protected answer. Two answers for one name occupy two slots. Preflight runs before either rewrites or
+the denylist are changed on that profile. A capacity failure does not block other profiles.
 
-+ Existing domain will be updated if redirect IP has changed
-+ If new domains are provided, they will be added
-+ The rest redirect settings are kept untouched
+#### Migrating an existing profile
 
-For `BLOCK`:
+1. Back up important rules. Configure the optional variables below in **Settings → Environments → DNS →
+   Environment variables**. If only a subset of a large list is needed, choose `NEXTDNS_OVERFLOW=TRUNCATE`
+   and list important names in `PRIORITY_REDIRECT`.
+2. Open **Actions → DNS Block&Redirect Configurer cron task → Run workflow**. Keep `dry_run` checked and leave
+   `adopt` blank. Inspect the plan under **Summary**. Preview reads the sources, the optional donor and
+   NextDNS rewrites. It skips Cloudflare and the denylist and saves neither DNS changes nor ownership.
+3. Previous versions did not mark their own records. All pre-existing records are protected by default.
+   If there are no free slots, `TRUNCATE` alone cannot help. Preview again with a comma-separated list of
+   exact names in `adopt`. Only a single IP answer for a name in the current, non-excluded input can be
+   imported. CNAMEs and multiple answers for the same name are excluded from import.
+4. **Use `*` only if you want to transfer every eligible answer**, including manual records with matching
+   names and different IPs. Set `NEXTDNS_PROTECT` first for any exceptions. An adopted answer may be
+   replaced or removed in the same run. Run imports with one NextDNS profile at a time. Inputs can be
+   visible in public Actions logs.
+5. Review the plan, then repeat with the same `adopt` value and `dry_run` unchecked to apply. Each run
+   recalculates the plan. Verify the result and the state save step. Scheduled runs never request adoption.
 
-+ If new domains are provided, they will be added
-+ The rest block settings are kept untouched
+| Variable | Behavior |
+| --- | --- |
+| `NEXTDNS_REWRITE_LIMIT` | Final target cap per profile, 1–500. Defaults to 500. For example, 470 leaves room for manual additions. |
+| `NEXTDNS_OVERFLOW` | `FAIL` (default) refuses an oversized plan before writes. `TRUNCATE` selects a subset and warns about omissions. If protected records occupy every slot and new ones are needed, both modes stop. |
+| `PRIORITY_REDIRECT` | Comma-separated domains in priority order, including subdomains. First matching priority wins. Ties and remaining names follow source and line order. |
+| `NEXTDNS_PROTECT` | Comma-separated domains and their subdomains to leave alone. They are never imported or created. Applying protection relinquishes prior ownership until explicitly reimported. |
+| `EXCLUDE_REDIRECT` | Removes domains and their subdomains from selection even if prioritized. Only owned records are deleted. |
 
-Previously generated data is removed **ONLY** when both `BLOCK` and `REDIRECT` sources were not provided.
+For local runs, set `NEXTDNS_DRY_RUN=true` to preview and `NEXTDNS_ADOPT` for a one-time import. Unset
+`NEXTDNS_ADOPT` after use. With neither variable set, the app applies changes without importing existing rules.
+
+#### Reading the plan
+
+- `Protected` counts records outside the script's control. `Adopt` counts records selected for import.
+  `Required` includes protected answers and the complete set of requested managed records.
+- `BLOCKED` means the script will stop before writes. For example, 830 required records exceed a cap of
+  500 by 330. `TRUNCATED` means only a subset fits. `FITS` means the full plan fits. `Planned` gives the final count.
+- The plan reports intended operations. Actual changes are verified by reading the profile again.
+  A replacement is created first when there is a free slot. At 500 records the app frees one slot at a time
+  and tries to restore the old answer if creation fails. The API calls are not atomic. Check the profile and
+  preview again after errors. Avoid concurrent edits.
+
+#### Ownership and cleanup
+
+The local `.dnsconf/nextdns` directory stores only HMAC tags bound to the profile, record ID, name and answer.
+Actions caches these tags even after partial failures. A lost cache, a rotated API key or a manual edit
+causes affected records to become protected. The cache is not a backup. Repeat the explicit import if needed.
+
+With `REDIRECT` enabled, managed answers are retired when they disappear from the sources or no longer make
+the selection. A failed or empty redirect source stops the sync. Without `REDIRECT`, rewrites stay untouched.
+`BLOCK` adds missing denylist entries. If both sources are unset, the app reports an error and leaves
+the profile alone.
 
 ---
 

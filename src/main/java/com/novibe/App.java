@@ -9,6 +9,7 @@ import com.novibe.common.exception.UserInputException;
 import com.novibe.common.util.EnvParser;
 import com.novibe.common.util.Log;
 import com.novibe.common.util.ProfileFailuresCollector;
+import com.novibe.dns.next_dns.service.RewriteOptions;
 import org.jspecify.annotations.NonNull;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
@@ -21,10 +22,19 @@ public class App {
 
     static void main() {
         final List<DnsProfile> dnsProfiles = EnvParser.parseProfiles();
+        final boolean preview = RewriteOptions.dryRun(System.getenv());
+        if (!EnvParser.parse(System.getenv("NEXTDNS_ADOPT")).isEmpty()
+                && dnsProfiles.stream().filter(p -> p.dnsProvider().equals("NEXTDNS")).count() > 1) {
+            throw UserInputException.noStackTrace("Run NEXTDNS_ADOPT with a single NextDNS profile.");
+        }
         final AnnotationConfigApplicationContext commonContext = loadCommonApplicationContext();
         final ProfileFailuresCollector profileFailuresCollector = new ProfileFailuresCollector();
 
         for (DnsProfile dnsProfile : dnsProfiles) {
+            if (preview && !dnsProfile.dnsProvider().equals("NEXTDNS")) {
+                Log.common("Skipping non-NextDNS profile " + dnsProfile.number() + " during NextDNS preview");
+                continue;
+            }
             AnnotationConfigApplicationContext currentContext = null;
             try {
                 currentContext = loadCurrentProfileContext(dnsProfile, commonContext);

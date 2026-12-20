@@ -21,5 +21,18 @@ jobs:
           java-version: '26'
           cache: maven
 
-      - name: Run tests
-        run: mvn -B test
+      - name: Run tests and package application
+        run: mvn -B clean package
+
+      - name: Check packaged JAR startup without external services
+        env:
+          DNS: NEXTDNS,CLOUDFLARE
+          CLIENT_ID: sample-a,sample-b
+          AUTH_SECRET: dummy-a,dummy-b
+          NEXTDNS_DRY_RUN: 'true'
+          BLOCK: https://example.invalid/unused
+        run: |
+          java --enable-preview -jar target/*.jar | tee startup.log
+          grep -F 'NextDNS preview only' startup.log
+          grep -F 'Skipping non-NextDNS profile 2' startup.log
+        shell: bash
