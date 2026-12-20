@@ -34,3 +34,7 @@ build/
 
 ### Mac OS ###
 .DS_Store
+
+
+# Local, per-profile NextDNS ownership tags
+.dnsconf/
