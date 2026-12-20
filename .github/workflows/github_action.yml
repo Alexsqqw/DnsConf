@@ -28,7 +28,7 @@ concurrency:
 
 jobs:
   build:
-    if: ${{ github.event_name != 'push' || (github.repository == 'Alexsqqw/DnsConf' && github.event.before == '36a753d151124de702a1933625fd0feef2a76c6d' && github.run_attempt == 1) }}
+    if: ${{ github.event_name != 'push' || (github.repository == 'Alexsqqw/DnsConf' && github.event.before == '720ec8601ded9212a95f9687238164f97d142451' && github.run_attempt == 1) }}
     runs-on: ubuntu-latest
     environment: DNS
 
@@ -72,7 +72,7 @@ jobs:
           NEXTDNS_OVERFLOW: ${{ vars.NEXTDNS_OVERFLOW || 'TRUNCATE' }}
           NEXTDNS_PROTECT: ${{ vars.NEXTDNS_PROTECT }}
           PRIORITY_REDIRECT: ${{ vars.PRIORITY_REDIRECT || 'openai.com,chatgpt.com,anthropic.com,claude.ai,gemini.google.com,googleapis.com' }}
-          NEXTDNS_DRY_RUN: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+          NEXTDNS_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
           NEXTDNS_ADOPT: ${{ inputs.adopt }}
           CLIENT_ID: ${{ secrets.CLIENT_ID }}
           AUTH_SECRET: ${{ secrets.AUTH_SECRET }}
@@ -84,17 +84,15 @@ jobs:
             [[ "${DNS^^}" == NEXTDNS && "$CLIENT_ID" != *,* && -z "$BLOCK" && -n "$REDIRECT" ]]
             [[ "$NEXTDNS_REWRITE_LIMIT" == 470 && "$NEXTDNS_OVERFLOW" == TRUNCATE ]]
             [[ "$PRIORITY_REDIRECT" == 'openai.com,chatgpt.com,anthropic.com,claude.ai,gemini.google.com,googleapis.com' ]]
-            echo 'Preview with no imported records'
-            NEXTDNS_DRY_RUN=true NEXTDNS_ADOPT='' java --enable-preview -jar target/*.jar
-            echo 'Preview with eligible single-address records imported'
-            NEXTDNS_DRY_RUN=true NEXTDNS_ADOPT='*' java --enable-preview -jar target/*.jar
+            echo 'Apply the approved one-time NextDNS import'
+            NEXTDNS_DRY_RUN=false NEXTDNS_ADOPT='*' java --enable-preview -jar target/*.jar
           else
             java --enable-preview -jar target/*.jar
           fi
 
       # A failed sync may already have created records.
       - name: Save NextDNS ownership
-        if: ${{ !cancelled() && github.event_name != 'push' && !inputs.dry_run && (steps.sync.outcome == 'success' || steps.sync.outcome == 'failure') && hashFiles('.dnsconf/nextdns/*.state') != '' }}
+        if: ${{ !cancelled() && !inputs.dry_run && (steps.sync.outcome == 'success' || steps.sync.outcome == 'failure') && hashFiles('.dnsconf/nextdns/*.state') != '' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .dnsconf/nextdns
