@@ -4,6 +4,15 @@ on:
   schedule:
     - cron: '30 1 * * *' # 04:30 MSK (01:30 UTC)
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Preview NextDNS rewrites only. No DNS writes, including Cloudflare.'
+        type: boolean
+        default: true
+      adopt:
+        description: 'Optional one-run NextDNS import: exact source names, comma-separated, or * for all eligible names'
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -53,13 +62,19 @@ jobs:
           REDIRECT: ${{ vars.REDIRECT }}
           EXCLUDE_REDIRECT: ${{ vars.EXCLUDE_REDIRECT }}
           DONOR_DNS: ${{ vars.DONOR_DNS }}
+          NEXTDNS_REWRITE_LIMIT: ${{ vars.NEXTDNS_REWRITE_LIMIT }}
+          NEXTDNS_OVERFLOW: ${{ vars.NEXTDNS_OVERFLOW }}
+          NEXTDNS_PROTECT: ${{ vars.NEXTDNS_PROTECT }}
+          PRIORITY_REDIRECT: ${{ vars.PRIORITY_REDIRECT }}
+          NEXTDNS_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          NEXTDNS_ADOPT: ${{ inputs.adopt }}
           CLIENT_ID: ${{ secrets.CLIENT_ID }}
           AUTH_SECRET: ${{ secrets.AUTH_SECRET }}
         run: java --enable-preview -jar target/*.jar
 
       # A failed sync may already have created records.
       - name: Save NextDNS ownership
-        if: ${{ !cancelled() && steps.sync.outcome != 'skipped' && hashFiles('.dnsconf/nextdns/*.state') != '' }}
+        if: ${{ !cancelled() && !inputs.dry_run && (steps.sync.outcome == 'success' || steps.sync.outcome == 'failure') && hashFiles('.dnsconf/nextdns/*.state') != '' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .dnsconf/nextdns

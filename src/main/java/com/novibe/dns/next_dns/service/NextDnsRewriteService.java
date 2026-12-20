@@ -1,6 +1,7 @@
 package com.novibe.dns.next_dns.service;
 
 import com.novibe.common.base_structures.BypassRoute;
+import com.novibe.common.exception.DnsApiException;
 import com.novibe.common.service.ExcludeRedirectCheckService;
 import com.novibe.common.util.Log;
 import com.novibe.dns.next_dns.http.NextDnsRewriteClient;
@@ -9,76 +10,100 @@ import com.novibe.dns.next_dns.http.dto.response.rewrite.RewriteDto;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
-import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
-
-import static java.util.Objects.nonNull;
+import java.util.Set;
 
 @Service
 @RequiredArgsConstructor
 public class NextDnsRewriteService {
 
-    private final NextDnsRewriteClient nextDnsRewriteClient;
-    private final ExcludeRedirectCheckService excludeRedirectCheckService;
+    private final NextDnsRewriteClient client;
+    private final ExcludeRedirectCheckService exclusions;
 
-    public Map<String, CreateRewriteDto> buildNewRewrites(List<BypassRoute> overrides) {
-        Map<String, CreateRewriteDto> rewriteDtos = new HashMap<>();
-        overrides.forEach(route -> rewriteDtos.putIfAbsent(route.website(), new CreateRewriteDto(route.website(), route.ip())));
-        return rewriteDtos;
+    public void synchronize(List<BypassRoute> routes, RewriteOptions options, RewriteOwnership ownership) {
+        List<RewriteDto> existing = client.fetchRewrites();
+        RewritePlan plan = RewritePlan.build(routes, existing, ownership::owns, exclusions::shouldExclude, options);
+        Log.common(plan.summary());
+        if (plan.conflicts() > 0) {
+            warn("Protected records take precedence over " + plan.conflicts() + " conflicting source answers.");
+        }
+        if (plan.blocked() && options.dryRun()) {
+            warn("Preview: this plan would stop before making changes. Review capacity and ownership.");
+        } else if (!plan.blocked() && plan.skipped() > 0) {
+            warn("TRUNCATE: omitting " + plan.skipped() + " lower priority rewrites to respect the limit.");
+        }
+        if (options.dryRun()) return;
+
+        plan.requireApplicable();
+        ownership.start(plan.managed());
+        if (plan.changes().isEmpty()) return;
+
+        Set<RewriteDto> expected = new HashSet<>(existing);
+        int completed = 0;
+        for (RewritePlan.Change change : plan.changes()) {
+            apply(change, expected, ownership);
+            Log.progress("Applied rewrite changes: " + ++completed + "/" + plan.changes().size());
+        }
+        Log.common("");
+        List<RewriteDto> actual = client.fetchRewrites();
+        if (actual.size() != expected.size() || !expected.equals(new HashSet<>(actual))) {
+            throw new DnsApiException("NextDNS rewrites changed during sync. Check the profile before retrying.");
+        }
+        Log.common("Verified " + actual.size() + " NextDNS rewrites");
     }
 
-    public List<CreateRewriteDto> cleanupOutdatedAndExcluded(Map<String, CreateRewriteDto> newRewriteRequests) {
-        List<RewriteDto> existingRewrites = getExistingRewrites();
+    private void apply(RewritePlan.Change change, Set<RewriteDto> expected, RewriteOwnership ownership) {
+        RewriteDto old = change.before();
+        CreateRewriteDto next = change.after();
 
-        List<String> outdatedIds = new ArrayList<>();
-        List<String> ignoredIds = new ArrayList<>();
-
-        for (RewriteDto existingRewrite : existingRewrites) {
-            String domain = existingRewrite.name();
-            String oldIp = existingRewrite.content();
-            if (excludeRedirectCheckService.shouldExclude(domain)) {
-                ignoredIds.add(existingRewrite.id());
-                newRewriteRequests.remove(domain);
-                continue;
+        // Use a spare slot to create first. At the hard limit free just one managed
+        // slot and attempt to put the old answer back if its replacement fails.
+        boolean freeSlot = next != null && expected.size() >= RewriteOptions.MAX_REWRITES;
+        if (freeSlot) {
+            if (old == null) throw new DnsApiException("No free NextDNS rewrite slot");
+            client.deleteRewrite(old.id());
+            expected.remove(old);
+        }
+        if (next != null) {
+            RewriteDto created;
+            try {
+                created = client.createRewrite(next);
+            } catch (RuntimeException failure) {
+                if (freeSlot) restoreIfPossible(old, next, ownership, failure);
+                throw failure;
             }
-            CreateRewriteDto request = newRewriteRequests.get(domain);
-            if (nonNull(request) && !request.content().equals(oldIp)) {
-                outdatedIds.add(existingRewrite.id());
-            } else {
-                newRewriteRequests.remove(domain);
+            ownership.created(created);
+            expected.add(created);
+        }
+        if (old != null) {
+            if (!freeSlot) {
+                client.deleteRewrite(old.id());
+                expected.remove(old);
             }
+            ownership.deleted(old);
         }
-        newRewriteRequests.keySet().removeIf(excludeRedirectCheckService::shouldExclude);
+    }
 
-        if (!outdatedIds.isEmpty()) {
-            Log.io("Removing %s outdated rewrites from NextDNS".formatted(outdatedIds.size()));
-            nextDnsRewriteClient.deleteRewritesByIds(outdatedIds);
+    private void restoreIfPossible(RewriteDto old, CreateRewriteDto next, RewriteOwnership ownership, RuntimeException failure) {
+        // A timeout does not tell us whether the server applied the POST. Re-read before compensation.
+        try {
+            List<RewriteDto> current = client.fetchRewrites();
+            if (current.size() < RewriteOptions.MAX_REWRITES && current.stream().noneMatch(r ->
+                    r.name().equals(old.name()) || (r.name().equals(next.name()) && RewritePlan.sameAnswer(r, next)))) {
+                RewriteDto restored = client.createRewrite(new CreateRewriteDto(old.name(), old.content()));
+                ownership.created(restored);
+                ownership.deleted(old);
+                warn("Replacement failed. The previous answer was restored. Earlier changes may have been applied.");
+                return;
+            }
+        } catch (RuntimeException restoreFailure) {
+            failure.addSuppressed(restoreFailure);
         }
-        if (!ignoredIds.isEmpty()) {
-            Log.io("Removing %s excluded rewrites from NextDNS".formatted(ignoredIds.size()));
-            nextDnsRewriteClient.deleteRewritesByIds(ignoredIds);
-        }
-        return List.copyOf(newRewriteRequests.values());
+        warn("Could not confirm restoration after a failed replacement. Inspect NextDNS before retrying.");
     }
 
-    public List<RewriteDto> getExistingRewrites() {
-        Log.io("Fetching existing rewrites from NextDNS");
-        return nextDnsRewriteClient.fetchRewrites();
+    private static void warn(String message) {
+        Log.common(("true".equals(System.getenv("GITHUB_ACTIONS")) ? "::warning::" : "Warning: ") + message);
     }
-
-    public void saveRewrites(List<CreateRewriteDto> createRewriteDtos) {
-        Log.io("Saving %s new rewrites to NextDNS...".formatted(createRewriteDtos.size()));
-        nextDnsRewriteClient.saveRewrites(createRewriteDtos);
-    }
-
-    public void removeAll() {
-        Log.io("Fetching existing rewrites from NextDNS");
-        List<RewriteDto> list = nextDnsRewriteClient.fetchRewrites();
-        List<String> ids = list.stream().map(RewriteDto::id).toList();
-        Log.io("Removing rewrites from NextDNS");
-        nextDnsRewriteClient.deleteRewritesByIds(ids);
-    }
-
 }

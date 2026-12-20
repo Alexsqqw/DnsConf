@@ -2,6 +2,8 @@ package com.novibe.dns.next_dns.http;
 
 import com.google.gson.Gson;
 import com.novibe.common.base_structures.DnsProfile;
+import com.novibe.common.exception.DnsApiException;
+import com.novibe.dns.next_dns.http.dto.response.rewrite.RewriteDto;
 import com.novibe.dns.next_dns.http.dto.request.CreateRewriteDto;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -10,9 +12,7 @@ import org.mockito.Mock;
 import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.PrintStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -22,7 +22,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.lenient;
@@ -47,26 +47,6 @@ class NextDnsRewriteClientTest {
     private NextDnsRewriteClient nextDnsRewriteClient;
 
     @Test
-    void sendsRequestPerRewrite() throws IOException, InterruptedException {
-        doReturn(response(200, "{}")).when(httpClient).send(any(), any());
-
-        nextDnsRewriteClient.saveRewrites(List.of(
-                new CreateRewriteDto("chatgpt.com", "1.2.3.4"),
-                new CreateRewriteDto("openai.com", "1.2.3.4")));
-
-        verify(httpClient, times(2)).send(any(), any());
-    }
-
-    @Test
-    void keepsSendingWhenApiAnswersWithErrors() throws IOException, InterruptedException {
-        doReturn(response(200, "{\"errors\":[{\"code\":\"invalidContent\"}]}")).when(httpClient).send(any(), any());
-
-        nextDnsRewriteClient.deleteRewritesByIds(List.of("first", "second", "third"));
-
-        verify(httpClient, times(3)).send(any(), any());
-    }
-
-    @Test
     void retriesRateLimitedRequest() throws IOException, InterruptedException {
         doReturn(Duration.ZERO).when(nextDnsRewriteClient).retryDelay();
         doReturn(response(429, "Rate exceeded"), response(200, "{\"data\":[]}"))
@@ -76,30 +56,50 @@ class NextDnsRewriteClientTest {
         verify(httpClient, times(2)).send(any(), any());
     }
 
+    private static final CreateRewriteDto REQUEST = new CreateRewriteDto("test.example", "192.0.2.1");
+
     @Test
-    void countsOnlySuccessfulRequestsInProgress() throws IOException, InterruptedException {
-        doReturn(response(200, "{\"errors\":[{\"code\":\"conflict\"}]}"), response(200, "{}"))
-                .when(httpClient).send(any(), any());
+    void returnsServerIdAndAcceptsEmptyDelete() throws Exception {
+        doReturn(response(200, """
+                {"data":{"id":"rw123","name":"test.example","type":"A","content":"192.0.2.1"}}
+                """), response(204, "")).when(httpClient).send(any(), any());
 
-        String log = captureLog(() -> nextDnsRewriteClient.saveRewrites(List.of(
-                new CreateRewriteDto("chatgpt.com", "1.2.3.4"),
-                new CreateRewriteDto("openai.com", "1.2.3.4"))));
-
-        assertTrue(log.contains("Current success progress: 1/2"));
-        assertFalse(log.contains("2/2"));
-        assertTrue(log.contains("Completed with 1 requests failed of 2"));
+        assertEquals(new RewriteDto("rw123", REQUEST.name(), REQUEST.content()), nextDnsRewriteClient.createRewrite(REQUEST));
+        nextDnsRewriteClient.deleteRewrite("rw123");
+        verify(httpClient, times(2)).send(any(), any());
     }
 
-    private String captureLog(Runnable action) {
-        PrintStream original = System.out;
-        ByteArrayOutputStream captured = new ByteArrayOutputStream();
-        System.setOut(new PrintStream(captured, true));
-        try {
-            action.run();
-        } finally {
-            System.setOut(original);
-        }
-        return captured.toString();
+    @Test
+    void treatsListLimitAsPermanentAndRedactsPayload() throws Exception {
+        doReturn(response(400, """
+                {"errors":[{"code":"listLimitExceeded","list":"rewrites","limit":500}]}
+                """)).when(httpClient).send(any(), any());
+
+        var failure = assertThrows(NextDnsRewriteClient.RewriteLimitException.class,
+                () -> nextDnsRewriteClient.createRewrite(REQUEST));
+        assertFalse(failure.getMessage().contains(REQUEST.name()));
+        assertFalse(failure.getMessage().contains("api.nextdns.test"));
+        verify(httpClient).send(any(), any());
+    }
+
+    @Test
+    void jsonErrorsWithHttp200AreNotSuccessfulWrites() throws Exception {
+        doReturn(response(200, """
+                {"errors":[{"code":"conflict"}]}
+                """)).when(httpClient).send(any(), any());
+
+        assertThrows(DnsApiException.class, () -> nextDnsRewriteClient.createRewrite(REQUEST));
+        assertThrows(DnsApiException.class, () -> nextDnsRewriteClient.deleteRewrite("rw1"));
+    }
+
+    @Test
+    void rejectsMissingDataOrMissingId() throws Exception {
+        doReturn(response(200, "{}"), response(200, """
+                {"data":{"name":"test.example","content":"192.0.2.1"}}
+                """)).when(httpClient).send(any(), any());
+
+        assertThrows(DnsApiException.class, () -> nextDnsRewriteClient.fetchRewrites());
+        assertThrows(DnsApiException.class, () -> nextDnsRewriteClient.createRewrite(REQUEST));
     }
 
     private HttpResponse<String> response(int statusCode, String body) {
