@@ -24,14 +24,14 @@ import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
  * credentials, profile IDs, hostnames or addresses. A changed ID or answer loses ownership.
  * One instance is used by one sequential profile sync.
  */
-public final class RewriteOwnership {
+final class RewriteOwnership {
 
     private final Mac mac;
     private final Path file;
     private final String profile;
     private final Set<String> tags = new HashSet<>();
 
-    public RewriteOwnership(Path directory, DnsProfile profile) {
+    RewriteOwnership(Path directory, DnsProfile profile) {
         try {
             mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(profile.authSecret().getBytes(UTF_8), "HmacSHA256"));

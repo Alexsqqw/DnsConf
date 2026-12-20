@@ -42,7 +42,7 @@ class NextDnsRewriteServiceTest {
         ownership().start(api.remote);
         var routes = routes(830);
         routes.subList(0, 174).forEach(route -> route.ip("192.0.2.2"));
-        var failure = assertThrows(DnsApiException.class, () -> service.synchronize(routes, STRICT, ownership()));
+        var failure = assertThrows(DnsApiException.class, () -> service.synchronize(routes, STRICT, PROFILE, directory));
         assertTrue(failure.getMessage().contains("required=830"));
         assertTrue(failure.getMessage().contains("over=330"));
         assertEquals(List.of(), api.writes);
@@ -53,7 +53,7 @@ class NextDnsRewriteServiceTest {
     void previewNeverWritesOrPersistsAdoption() throws IOException {
         api.remote.addAll(existing(1));
         var options = RewriteOptions.from(Map.of("NEXTDNS_DRY_RUN", "true", "NEXTDNS_ADOPT", "*"));
-        service.synchronize(routes(2), options, ownership());
+        service.synchronize(routes(2), options, PROFILE, directory);
         assertTrue(api.writes.isEmpty());
         try (var paths = Files.list(directory)) {
             assertEquals(0, paths.count());
@@ -62,7 +62,7 @@ class NextDnsRewriteServiceTest {
 
     @Test
     void tagsSurviveRestartsAndDoNotRevealRecordData() throws IOException {
-        service.synchronize(routes(2), STRICT, ownership());
+        service.synchronize(routes(2), STRICT, PROFILE, directory);
         var created = api.remote.getFirst();
         assertTrue(ownership().owns(created));
         assertFalse(new RewriteOwnership(directory, new DnsProfile("NEXTDNS", "second", "test-secret", 1, null)).owns(created));
@@ -74,20 +74,20 @@ class NextDnsRewriteServiceTest {
         }
 
         api.writes.clear();
-        service.synchronize(routes(2), STRICT, ownership());
+        service.synchronize(routes(2), STRICT, PROFILE, directory);
         assertTrue(api.writes.isEmpty());
-        service.synchronize(routes(1), STRICT, ownership());
+        service.synchronize(routes(1), STRICT, PROFILE, directory);
         assertEquals(List.of(created), api.remote);
     }
 
     @Test
     void manualEditsAndRecreationsLoseOwnership() {
-        service.synchronize(routes(3), STRICT, ownership());
+        service.synchronize(routes(3), STRICT, PROFILE, directory);
         var edited = new RewriteDto(api.remote.get(0).id(), "host0.example", "192.0.2.55");
         var recreated = new RewriteDto("manual", "host1.example", "192.0.2.1");
         api.remote.set(0, edited);
         api.remote.set(1, recreated);
-        service.synchronize(routes(1), STRICT, ownership());
+        service.synchronize(routes(1), STRICT, PROFILE, directory);
         assertEquals(List.of(edited, recreated), api.remote);
         assertFalse(ownership().owns(edited));
         assertFalse(ownership().owns(recreated));
@@ -98,13 +98,13 @@ class NextDnsRewriteServiceTest {
         api.remote.addAll(existing(500));
         var options = RewriteOptions.from(Map.of("NEXTDNS_OVERFLOW", "TRUNCATE", "NEXTDNS_ADOPT", "*",
                 "PRIORITY_REDIRECT", "host829.example", "NEXTDNS_PROTECT", "host499.example"));
-        service.synchronize(routes(830), options, ownership());
+        service.synchronize(routes(830), options, PROFILE, directory);
         assertEquals(500, api.remote.size());
         assertTrue(api.remote.contains(existing(500).getLast()));
         assertEquals(List.of("DELETE id498", "POST host829.example"), api.writes);
         api.writes.clear();
         service.synchronize(routes(830), RewriteOptions.from(Map.of("NEXTDNS_OVERFLOW", "TRUNCATE",
-                "PRIORITY_REDIRECT", "host829.example")), ownership());
+                "PRIORITY_REDIRECT", "host829.example")), PROFILE, directory);
         assertTrue(api.writes.isEmpty());
     }
 
@@ -114,7 +114,7 @@ class NextDnsRewriteServiceTest {
         ownership().start(api.remote);
         api.failNextPost = true;
         assertThrows(DnsApiException.class, () -> service.synchronize(
-                List.of(new BypassRoute("192.0.2.2", "host0.example")), STRICT, ownership()));
+                List.of(new BypassRoute("192.0.2.2", "host0.example")), STRICT, PROFILE, directory));
         assertEquals(List.of("POST host0.example"), api.writes);
         assertEquals(existing(1), api.remote);
     }
@@ -127,7 +127,7 @@ class NextDnsRewriteServiceTest {
         var targets = routes(500);
         targets.getFirst().ip("192.0.2.2");
         targets.getLast().ip("192.0.2.3");
-        assertThrows(DnsApiException.class, () -> service.synchronize(targets, STRICT, ownership()));
+        assertThrows(DnsApiException.class, () -> service.synchronize(targets, STRICT, PROFILE, directory));
         assertEquals(List.of("DELETE id0", "POST host0.example", "POST host0.example"), api.writes);
         assertEquals(500, api.remote.size());
         assertEquals("192.0.2.1", api.remote.getLast().content());
@@ -137,7 +137,7 @@ class NextDnsRewriteServiceTest {
     @Test
     void missingOrCorruptStateDoesNotPermitDeletion() throws IOException {
         api.remote.addAll(existing(2));
-        service.synchronize(routes(1), STRICT, ownership());
+        service.synchronize(routes(1), STRICT, PROFILE, directory);
         assertTrue(api.writes.isEmpty());
         try (var paths = Files.list(directory)) {
             Files.writeString(paths.findFirst().orElseThrow(), "not a valid tag");
@@ -147,9 +147,36 @@ class NextDnsRewriteServiceTest {
     }
 
     @Test
+    void resumesAfterInterruptionBetweenCreateAndDelete() {
+        service.synchronize(routes(1), STRICT, PROFILE, directory);
+        var changed = List.of(new BypassRoute("192.0.2.77", "host0.example"));
+        api.failNextDelete = true;
+        assertThrows(DnsApiException.class, () -> service.synchronize(changed, STRICT, PROFILE, directory));
+        assertEquals(2, api.remote.size());
+        assertTrue(api.remote.stream().allMatch(ownership()::owns));
+
+        api.writes.clear();
+        service.synchronize(changed, STRICT, PROFILE, directory);
+        assertEquals(List.of("DELETE new1"), api.writes);
+        assertEquals(1, api.remote.size());
+        assertEquals("192.0.2.77", api.remote.getFirst().content());
+    }
+
+    @Test
+    void missingOwnershipForOneOfTwoAddressesProtectsBoth() {
+        service.synchronize(routes(1), STRICT, PROFILE, directory);
+        api.remote.add(new RewriteDto("manual", "host0.example", "2001:db8::20"));
+        api.writes.clear();
+        service.synchronize(List.of(new BypassRoute("192.0.2.99", "host0.example")),
+                RewriteOptions.from(Map.of("NEXTDNS_ADOPT", "*")), PROFILE, directory);
+        assertTrue(api.writes.isEmpty());
+        assertEquals(2, api.remote.size());
+    }
+
+    @Test
     void detectsConcurrentChangesAtVerification() {
         api.concurrentChange = true;
-        assertThrows(DnsApiException.class, () -> service.synchronize(routes(1), STRICT, ownership()));
+        assertThrows(DnsApiException.class, () -> service.synchronize(routes(1), STRICT, PROFILE, directory));
         assertTrue(ownership().owns(api.remote.getFirst()));
     }
 
@@ -157,6 +184,7 @@ class NextDnsRewriteServiceTest {
         final List<RewriteDto> remote = new ArrayList<>();
         final List<String> writes = new ArrayList<>();
         boolean failNextPost;
+        boolean failNextDelete;
         boolean concurrentChange;
 
         @Override
@@ -181,6 +209,10 @@ class NextDnsRewriteServiceTest {
         @Override
         public void deleteRewrite(String id) {
             writes.add("DELETE " + id);
+            if (failNextDelete) {
+                failNextDelete = false;
+                throw new DnsApiException("delete failed");
+            }
             assertTrue(remote.removeIf(row -> row.id().equals(id)));
         }
     }

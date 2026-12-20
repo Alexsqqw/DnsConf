@@ -28,7 +28,7 @@ public class NextDnsRewriteClient extends AbstractNextDnsApiClient {
     public RewriteDto createRewrite(CreateRewriteDto request) {
         RewriteDto created = requireData(post(path(), request, SingleRewriteResponse.class));
         if (created.id() == null || !created.id().matches("[A-Za-z0-9_-]+")
-                || !request.name().equals(created.name()) || created.content() == null || created.content().isBlank()) {
+                || !request.name().equals(created.name()) || !request.matchesAnswer(created.content())) {
             throw new DnsApiException("NextDNS did not confirm the created rewrite. Inspect the profile before retrying.");
         }
         return created;

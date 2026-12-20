@@ -93,6 +93,14 @@ class NextDnsRewriteClientTest {
     }
 
     @Test
+    void mismatchedServerAnswerIsNotAcceptedAsOwned() throws Exception {
+        doReturn(response(200, """
+                {"data":{"id":"rw123","name":"test.example","content":"192.0.2.99"}}
+                """)).when(httpClient).send(any(), any());
+        assertThrows(DnsApiException.class, () -> nextDnsRewriteClient.createRewrite(REQUEST));
+    }
+
+    @Test
     void rejectsMissingDataOrMissingId() throws Exception {
         doReturn(response(200, "{}"), response(200, """
                 {"data":{"name":"test.example","content":"192.0.2.1"}}

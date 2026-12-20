@@ -40,28 +40,34 @@ record RewritePlan(List<RewriteDto> managed, List<Change> changes, int adopted, 
         // Count actual records, including multi-address hosts, rather than distinct names.
         Map<String, List<RewriteDto>> current = groupByName(existing);
         Map<String, RewriteDto> managed = new LinkedHashMap<>();
+        List<RewriteDto> surplus = new ArrayList<>();
         int adopted = 0;
         int conflicts = 0;
         for (var entry : current.entrySet()) {
             String name = entry.getKey();
-            RewriteDto record = entry.getValue().getFirst();
-            boolean unique = entry.getValue().size() == 1;
-            boolean eligible = unique && isAddress(record.content()) && !options.protectedName(name);
-            if (eligible && owns.test(record)) {
-                managed.put(name, record);
-            } else if (eligible && desired.containsKey(name)
+            List<RewriteDto> records = entry.getValue();
+            CreateRewriteDto requested = desired.get(name);
+            boolean eligible = !options.protectedName(name) && records.stream().allMatch(r -> isAddress(r.content()));
+            if (eligible && records.stream().allMatch(owns)) {
+                // A previous POST may have succeeded before the old answer could be deleted.
+                // Only reconcile multiple answers if every one has a matching ownership tag.
+                RewriteDto keep = records.stream().filter(r -> requested != null && requested.matchesAnswer(r.content()))
+                        .findFirst().orElse(records.getFirst());
+                managed.put(name, keep);
+                records.stream().filter(r -> !r.equals(keep)).forEach(surplus::add);
+            } else if (eligible && records.size() == 1 && requested != null
                     && (options.adopt().contains("*") || options.adopt().contains(name))) {
-                managed.put(name, record);
+                managed.put(name, records.getFirst());
                 adopted++;
             } else {
-                CreateRewriteDto requested = desired.remove(name);
-                if (requested != null && entry.getValue().stream().noneMatch(r -> sameAnswer(r, requested))) {
-                    conflicts++;
-                }
+                desired.remove(name);
+                if (requested != null && records.stream().noneMatch(r -> requested.matchesAnswer(r.content()))) conflicts++;
             }
         }
-
-        int protectedCount = existing.size() - managed.size();
+        desired.keySet().removeIf(options::protectedName);
+        List<RewriteDto> owned = new ArrayList<>(managed.values());
+        owned.addAll(surplus);
+        int protectedCount = existing.size() - owned.size();
         int required = protectedCount + desired.size();
         int capacity = Math.max(0, options.limit() - protectedCount);
         int skipped = Math.max(0, desired.size() - capacity);
@@ -73,8 +79,8 @@ record RewritePlan(List<RewriteDto> managed, List<Change> changes, int adopted, 
                 .sorted(Comparator.comparingInt(r -> options.priorityOf(r.name())))
                 .limit(capacity)
                 .toList();
-        List<Change> changes = blocked ? List.of() : diff(managed, selected);
-        return new RewritePlan(List.copyOf(managed.values()), changes, adopted, protectedCount,
+        List<Change> changes = blocked ? List.of() : diff(managed, selected, surplus);
+        return new RewritePlan(List.copyOf(owned), changes, adopted, protectedCount,
                 conflicts, required, skipped, options.limit(), blocked);
     }
 
@@ -92,7 +98,8 @@ record RewritePlan(List<RewriteDto> managed, List<Change> changes, int adopted, 
         return grouped;
     }
 
-    private static List<Change> diff(Map<String, RewriteDto> managed, List<CreateRewriteDto> selected) {
+    private static List<Change> diff(Map<String, RewriteDto> managed, List<CreateRewriteDto> selected,
+                                     List<RewriteDto> surplus) {
         Map<String, RewriteDto> remaining = new LinkedHashMap<>(managed);
         List<Change> changes = new ArrayList<>();
         List<CreateRewriteDto> additions = new ArrayList<>();
@@ -100,11 +107,12 @@ record RewritePlan(List<RewriteDto> managed, List<Change> changes, int adopted, 
             RewriteDto old = remaining.remove(target.name());
             if (old == null) {
                 additions.add(target);
-            } else if (!sameAnswer(old, target)) {
+            } else if (!target.matchesAnswer(old.content())) {
                 changes.add(new Change(old, target));
             }
         }
-        ArrayDeque<RewriteDto> stale = new ArrayDeque<>(remaining.values());
+        ArrayDeque<RewriteDto> stale = new ArrayDeque<>(surplus);
+        stale.addAll(remaining.values());
         for (CreateRewriteDto addition : additions) {
             changes.add(new Change(stale.pollFirst(), addition));
         }
@@ -113,6 +121,7 @@ record RewritePlan(List<RewriteDto> managed, List<Change> changes, int adopted, 
     }
 
     private static boolean isAddress(String value) {
+        if (value == null) return false;
         try {
             InetAddress.ofLiteral(value);
             return true;
@@ -121,24 +130,46 @@ record RewritePlan(List<RewriteDto> managed, List<Change> changes, int adopted, 
         }
     }
 
-    static boolean sameAnswer(RewriteDto existing, CreateRewriteDto target) {
-        return existing.content().equals(target.content()) || (isAddress(existing.content())
-                && InetAddress.ofLiteral(existing.content()).equals(InetAddress.ofLiteral(target.content())));
+    private long creates() {
+        return changes.stream().filter(change -> change.after() != null).count();
+    }
+
+    private long deletes() {
+        return changes.stream().filter(change -> change.before() != null).count();
+    }
+
+    private long planned() {
+        return protectedCount + managed.size() + creates() - deletes();
     }
 
     String summary() {
-        long creates = changes.stream().filter(change -> change.after() != null).count();
-        long deletes = changes.stream().filter(change -> change.before() != null).count();
         return ("NextDNS rewrites: current=%d, protected=%d, conflicts=%d, adopted=%d, required=%d, "
                 + "limit=%d, over=%d, create=%d, delete=%d, planned=%d")
                 .formatted(protectedCount + managed.size(), protectedCount, conflicts, adopted, required,
-                        limit, Math.max(0, required - limit), creates, deletes, protectedCount + managed.size() + creates - deletes);
+                        limit, Math.max(0, required - limit), creates(), deletes(), planned());
+    }
+
+    String markdown(int profileNumber, RewriteOptions options) {
+        String result = blocked ? "BLOCKED" : skipped > 0 ? "TRUNCATED" : "FITS";
+        return """
+                ### NextDNS profile %d — %s (%s, %s)
+
+                | Current | Protected | Adopt | Required | Limit | Over | POST | DELETE | Planned |
+                | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+                | %d | %d | %d | %d | %d | %d | %d | %d | %d |
+
+                Protected name conflicts: %d. Counts describe the plan before writes.
+
+                """.formatted(profileNumber, options.dryRun() ? "preview" : "plan", options.overflow(), result,
+                protectedCount + managed.size(), protectedCount, adopted, required, limit, Math.max(0, required - limit),
+                creates(), deletes(), planned(), conflicts);
     }
 
     void requireApplicable() {
-        if (blocked) {
-            throw new DnsApiException(summary() + ". No changes made. Reduce REDIRECT, review protected records "
-                    + "or explicitly select NEXTDNS_OVERFLOW=TRUNCATE with available managed slots.");
-        }
+        if (!blocked) return;
+        String hint = protectedCount >= limit
+                ? "No available managed slots. Review protected records and preview a one-time import if appropriate."
+                : "Reduce REDIRECT, add exclusions or explicitly select NEXTDNS_OVERFLOW=TRUNCATE.";
+        throw new DnsApiException(summary() + ". No changes made to this profile. " + hint);
     }
 }

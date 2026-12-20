@@ -9,13 +9,14 @@ import com.novibe.common.util.Log;
 import com.novibe.dns.next_dns.service.NextDnsDenyService;
 import com.novibe.dns.next_dns.service.NextDnsRewriteService;
 import com.novibe.dns.next_dns.service.RewriteOptions;
-import com.novibe.dns.next_dns.service.RewriteOwnership;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import static com.novibe.common.config.EnvironmentVariables.BLOCK;
 import static com.novibe.common.config.EnvironmentVariables.REDIRECT;
@@ -45,18 +46,19 @@ public class NextDnsTaskRunner extends DnsTaskRunner {
 
         // Finish rewrite preflight before performing ANY writes to this profile, including the denylist.
         if (!redirectSources.isEmpty()) {
-            List<BypassRoute> routes = new ArrayList<>();
+            Map<String, BypassRoute> unique = new LinkedHashMap<>();
             for (String source : redirectSources) {
                 List<BypassRoute> loaded = overrideListsLoader.fetchWebsites(List.of(source));
                 if (loaded.isEmpty()) {
                     throw new DnsApiException("One REDIRECT source returned no valid addresses. No NextDNS settings changed.");
                 }
-                routes.addAll(loaded);
+                loaded.forEach(route -> unique.putIfAbsent(route.website(), route));
             }
+            List<BypassRoute> routes = new ArrayList<>(unique.values());
             if (dnsProfile.donorDns() != null) {
                 DonorDnsUtils.replaceIPs(routes, dnsProfile);
             }
-            nextDnsRewriteService.synchronize(routes, options, new RewriteOwnership(stateDirectory, dnsProfile));
+            nextDnsRewriteService.synchronize(routes, options, dnsProfile, stateDirectory);
         }
         if (options.dryRun()) {
             Log.common("NextDNS preview only. No rewrites or denylist entries modified.");

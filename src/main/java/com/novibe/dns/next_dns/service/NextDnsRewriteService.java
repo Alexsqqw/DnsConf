@@ -1,6 +1,7 @@
 package com.novibe.dns.next_dns.service;
 
 import com.novibe.common.base_structures.BypassRoute;
+import com.novibe.common.base_structures.DnsProfile;
 import com.novibe.common.exception.DnsApiException;
 import com.novibe.common.service.ExcludeRedirectCheckService;
 import com.novibe.common.util.Log;
@@ -10,6 +11,10 @@ import com.novibe.dns.next_dns.http.dto.response.rewrite.RewriteDto;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -21,10 +26,20 @@ public class NextDnsRewriteService {
     private final NextDnsRewriteClient client;
     private final ExcludeRedirectCheckService exclusions;
 
-    public void synchronize(List<BypassRoute> routes, RewriteOptions options, RewriteOwnership ownership) {
+    public void synchronize(List<BypassRoute> routes, RewriteOptions options, DnsProfile profile, Path stateDirectory) {
+        RewriteOwnership ownership = new RewriteOwnership(stateDirectory, profile);
         List<RewriteDto> existing = client.fetchRewrites();
         RewritePlan plan = RewritePlan.build(routes, existing, ownership::owns, exclusions::shouldExclude, options);
         Log.common(plan.summary());
+        String summary = System.getenv("DNSCONF_SUMMARY");
+        if (summary != null && !summary.isBlank()) {
+            try {
+                Files.writeString(Path.of(summary), plan.markdown(profile.number(), options),
+                        StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            } catch (IOException ignored) {
+                warn("Could not write job summary. See the rewrite counts in the log.");
+            }
+        }
         if (plan.conflicts() > 0) {
             warn("Protected records take precedence over " + plan.conflicts() + " conflicting source answers.");
         }
@@ -57,10 +72,10 @@ public class NextDnsRewriteService {
         RewriteDto old = change.before();
         CreateRewriteDto next = change.after();
 
-        // Use a spare slot to create first. At the hard limit free just one managed
+        // Use a spare slot to create first. At the provider limit free one managed
         // slot and attempt to put the old answer back if its replacement fails.
-        boolean freeSlot = next != null && expected.size() >= RewriteOptions.MAX_REWRITES;
-        if (freeSlot) {
+        boolean deleteFirst = next != null && expected.size() >= RewriteOptions.MAX_REWRITES;
+        if (deleteFirst) {
             if (old == null) throw new DnsApiException("No free NextDNS rewrite slot");
             client.deleteRewrite(old.id());
             expected.remove(old);
@@ -70,14 +85,14 @@ public class NextDnsRewriteService {
             try {
                 created = client.createRewrite(next);
             } catch (RuntimeException failure) {
-                if (freeSlot) restoreIfPossible(old, next, ownership, failure);
+                if (deleteFirst) restoreIfPossible(old, next, ownership, failure);
                 throw failure;
             }
             ownership.created(created);
             expected.add(created);
         }
         if (old != null) {
-            if (!freeSlot) {
+            if (!deleteFirst) {
                 client.deleteRewrite(old.id());
                 expected.remove(old);
             }
@@ -90,7 +105,7 @@ public class NextDnsRewriteService {
         try {
             List<RewriteDto> current = client.fetchRewrites();
             if (current.size() < RewriteOptions.MAX_REWRITES && current.stream().noneMatch(r ->
-                    r.name().equals(old.name()) || (r.name().equals(next.name()) && RewritePlan.sameAnswer(r, next)))) {
+                    r.name().equals(old.name()) || (r.name().equals(next.name()) && next.matchesAnswer(r.content())))) {
                 RewriteDto restored = client.createRewrite(new CreateRewriteDto(old.name(), old.content()));
                 ownership.created(restored);
                 ownership.deleted(old);
@@ -104,6 +119,6 @@ public class NextDnsRewriteService {
     }
 
     private static void warn(String message) {
-        Log.common(("true".equals(System.getenv("GITHUB_ACTIONS")) ? "::warning::" : "Warning: ") + message);
+        Log.common((System.getenv("DNSCONF_SUMMARY") == null ? "Warning: " : "::warning::") + message);
     }
 }

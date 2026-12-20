@@ -70,7 +70,7 @@ jobs:
           NEXTDNS_ADOPT: ${{ inputs.adopt }}
           CLIENT_ID: ${{ secrets.CLIENT_ID }}
           AUTH_SECRET: ${{ secrets.AUTH_SECRET }}
-        run: java --enable-preview -jar target/*.jar
+        run: DNSCONF_SUMMARY="$GITHUB_STEP_SUMMARY" java --enable-preview -jar target/*.jar
 
       # A failed sync may already have created records.
       - name: Save NextDNS ownership

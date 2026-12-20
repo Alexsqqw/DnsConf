@@ -108,6 +108,19 @@ class RewritePlanTest {
     }
 
     @Test
+    void protectedNamesAreNotCreatedAndReportContainsOnlyCounts() {
+        var options = RewriteOptions.from(Map.of("NEXTDNS_PROTECT", "host1.example", "NEXTDNS_DRY_RUN", "true"));
+        var plan = RewritePlan.build(routes(2), List.of(), r -> false, d -> false, options);
+        assertEquals(1, plan.changes().size());
+        assertEquals("host0.example", plan.changes().getFirst().after().name());
+        String report = plan.markdown(8, options);
+        assertTrue(report.contains("profile 8"));
+        assertTrue(report.contains("preview"));
+        assertFalse(report.contains("host0"));
+        assertFalse(report.contains(IP));
+    }
+
+    @Test
     void explicitImportOnlyMatchesExactRequestedNames() {
         var options = RewriteOptions.from(Map.of("NEXTDNS_ADOPT", "HOST1.example,host2.example"));
         var plan = RewritePlan.build(routes(2), existing(3), r -> false, d -> false, options);
