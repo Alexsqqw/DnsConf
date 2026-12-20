@@ -225,6 +225,11 @@ The script reads existing records, deduplicates inputs, applies exclusions and r
 protected answer. Two answers for one name occupy two slots. Preflight runs before either rewrites or
 the denylist are changed on that profile. A capacity failure does not block other profiles.
 
+**In this fork**, [GitHub Actions](.github/workflows/github_action.yml) uses a final cap of **470** and
+`TRUNCATE`. Priority goes to `openai.com`, `chatgpt.com`, `anthropic.com`, `claude.ai`, `gemini.google.com`
+and `googleapis.com`, including subdomains. Non-empty variables in the GitHub `DNS` environment override
+these values. Scheduled runs do not adopt records. Manual runs preview by default.
+
 #### Migrating an existing profile
 
 1. Back up important rules. Configure the optional variables below in **Settings → Environments → DNS →
@@ -246,8 +251,8 @@ the denylist are changed on that profile. A capacity failure does not block othe
 
 | Variable | Behavior |
 | --- | --- |
-| `NEXTDNS_REWRITE_LIMIT` | Final target cap per profile, 1–500. Defaults to 500. For example, 470 leaves room for manual additions. |
-| `NEXTDNS_OVERFLOW` | `FAIL` (default) refuses an oversized plan before writes. `TRUNCATE` selects a subset and warns about omissions. If protected records occupy every slot and new ones are needed, both modes stop. |
+| `NEXTDNS_REWRITE_LIMIT` | Final target cap per profile, 1–500. Local runs default to 500. A cap of 470 leaves room for manual additions. |
+| `NEXTDNS_OVERFLOW` | `FAIL` (local default) refuses an oversized plan before writes. `TRUNCATE` selects a subset and warns about omissions. If protected records occupy every slot and new ones are needed, both modes stop. |
 | `PRIORITY_REDIRECT` | Comma-separated domains in priority order, including subdomains. First matching priority wins. Ties and remaining names follow source and line order. |
 | `NEXTDNS_PROTECT` | Comma-separated domains and their subdomains to leave alone. They are never imported or created. Applying protection relinquishes prior ownership until explicitly reimported. |
 | `EXCLUDE_REDIRECT` | Removes domains and their subdomains from selection even if prioritized. Only owned records are deleted. |
